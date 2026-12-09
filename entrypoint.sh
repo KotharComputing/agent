@@ -49,6 +49,15 @@ arch=$(uname -m)
 
 DL_URL="${API_BASE}/v1/agents/\$dl?arch=${arch}&imageVersion=${KOTHAR_AGENT_DOCKER_IMAGE_VERSION}"
 
+remove_agent_tree() {
+  local tree="$1"
+  if [[ -d "$tree" && ! -L "$tree" ]]; then
+    # Updates can contain read-only directories. Change only directories we own.
+    find "$tree" -type d -uid "$EUID" ! -perm -0700 -exec chmod u+rwx -- {} \; || true
+  fi
+  rm -rf -- "$tree"
+}
+
 install_agent_tree() {
   local extracted_root="$1"
   local staging_dir="$extracted_root"
@@ -68,7 +77,7 @@ install_agent_tree() {
   mkdir -p "$(dirname "$AGENT_DIR")" || return 1
   next_dir=$(mktemp -d "${AGENT_DIR}.staging.XXXXXX") || return 1
   if ! cp -a -- "${staging_dir}/." "$next_dir/" || ! chmod +x "${next_dir}/agent"; then
-    rm -rf -- "$next_dir"
+    remove_agent_tree "$next_dir"
     return 1
   fi
 
@@ -80,7 +89,7 @@ install_agent_tree() {
     *)
       if [[ ! -f "${next_dir}/agent.bundle" || -L "${next_dir}/agent.bundle" ]]; then
         echo "Agent update missing expected regular 'agent.bundle' signature bundle" >&2
-        rm -rf -- "$next_dir"
+        remove_agent_tree "$next_dir"
         return 1
       fi
       # Explicit trust material avoids TUF network refreshes for standardized bundles.
@@ -94,7 +103,7 @@ install_agent_tree() {
         --certificate-identity-regexp '^https://gitlab.com/kothardev/.+' \
         --certificate-oidc-issuer=https://gitlab.com "${trust_args[@]}" >/dev/null; then
         echo "Agent signature verification failed; keeping the current agent." >&2
-        rm -rf -- "$next_dir"
+        remove_agent_tree "$next_dir"
         return 1
       fi
       ;;
@@ -102,8 +111,8 @@ install_agent_tree() {
 
   local previous_dir="${AGENT_DIR}.previous"
   if [[ -e "$AGENT_DIR" ]]; then
-    if ! rm -rf -- "$previous_dir" || ! mv -T -- "$AGENT_DIR" "$previous_dir"; then
-      rm -rf -- "$next_dir"
+    if ! remove_agent_tree "$previous_dir" || ! mv -T -- "$AGENT_DIR" "$previous_dir"; then
+      remove_agent_tree "$next_dir"
       return 1
     fi
   fi
@@ -112,7 +121,7 @@ install_agent_tree() {
     if [[ -d "$previous_dir" ]] && ! mv -T -- "$previous_dir" "$AGENT_DIR"; then
       echo "Could not restore previous agent; it remains at ${previous_dir}." >&2
     fi
-    rm -rf -- "$next_dir"
+    remove_agent_tree "$next_dir"
     return 1
   fi
   return 0
@@ -132,22 +141,22 @@ download_bin() {
     "$DL_URL" \
     -o "$archive_tmp"; then
     rm -f "$archive_tmp"
-    rm -rf "$extract_dir"
+    remove_agent_tree "$extract_dir"
     exit 1
   fi
 
   if ! unzip -q "$archive_tmp" -d "$extract_dir"; then
     rm -f "$archive_tmp"
-    rm -rf "$extract_dir"
+    remove_agent_tree "$extract_dir"
     exit 1
   fi
 
   rm -f "$archive_tmp"
   if ! install_agent_tree "$extract_dir"; then
-    rm -rf "$extract_dir"
+    remove_agent_tree "$extract_dir"
     exit 1
   fi
-  rm -rf "$extract_dir"
+  remove_agent_tree "$extract_dir"
   echo "Installed agent."
 }
 
@@ -155,6 +164,12 @@ download_bin() {
 if [[ ! -e "$AGENT_DIR" && -d "${AGENT_DIR}.previous" ]]; then
   mv -T -- "${AGENT_DIR}.previous" "$AGENT_DIR"
 fi
+for orphan in "${AGENT_DIR}.staging."??????; do
+  [[ -d "$orphan" && ! -L "$orphan" ]] || continue
+  if ! remove_agent_tree "$orphan"; then
+    echo "WARNING: could not remove staging directory $orphan; continuing startup." >&2
+  fi
+done
 
 # Seed once if missing
 if [[ ! -x "$BIN" ]]; then
@@ -197,24 +212,24 @@ while true; do
     if [[ -d "$agent_tmp_dir" ]]; then
       echo "Applying agent update…"
       if install_agent_tree "$agent_tmp_dir"; then
-        rm -rf -- "$agent_tmp_dir"
+        remove_agent_tree "$agent_tmp_dir"
         continue
       else
         echo "Failed to install agent update from ${agent_tmp_dir}; removing and retrying download." >&2
-        rm -rf "$agent_tmp_dir"
+        remove_agent_tree "$agent_tmp_dir"
       fi
     elif [[ -f "$agent_tmp_archive" ]]; then
       echo "Applying agent update from archive…"
       tmp_extract_dir=$(mktemp -d)
       if unzip -q "$agent_tmp_archive" -d "$tmp_extract_dir" && install_agent_tree "$tmp_extract_dir"; then
         rm -f "$agent_tmp_archive"
-        rm -rf "$tmp_extract_dir"
+        remove_agent_tree "$tmp_extract_dir"
         continue
       else
         echo "Failed to install agent update from ${agent_tmp_archive}; removing and retrying download." >&2
       fi
       rm -f "$agent_tmp_archive"
-      rm -rf "$tmp_extract_dir"
+      remove_agent_tree "$tmp_extract_dir"
     fi
 
     echo "Update requested (rc=75) but no usable agent bundle found; attempting fresh download."

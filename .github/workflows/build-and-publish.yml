@@ -40,20 +40,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Enable the multi-platform image store
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Test agent installation and signature verification
-        run: |
-          for arch in amd64 arm64; do
-            image="kothar-agent:test-${arch}"
-            docker buildx build --pull --no-cache --load --platform "linux/${arch}" -t "$image" .
-            bash tests/entrypoint.sh "$image" "$arch"
-            bash tests/cosign.sh "$image" "$arch"
-          done
+        with:
+          driver: docker
 
       - name: Determine build metadata
         id: build_meta
@@ -63,14 +61,6 @@ jobs:
           RELEASE_ACTION: ${{ github.event.action }}
           RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
           RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
-
-      - name: Log in to the container registry
-        if: ${{ steps.build_meta.outputs.push == 'true' }}
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
@@ -88,14 +78,14 @@ jobs:
           annotations: |
             org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
 
-      - name: Build and push multi-architecture image
+      - name: Build multi-architecture image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           pull: true
           no-cache: true
-          push: ${{ steps.build_meta.outputs.push == 'true' }}
+          load: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -104,6 +94,33 @@ jobs:
             KOTHAR_AGENT_DOCKER_IMAGE_VERSION=${{ steps.build_meta.outputs.version }}
             OCI_IMAGE_DESCRIPTION=${{ env.IMAGE_DESCRIPTION }}
           provenance: mode=min
+
+      - name: Test agent installation and signature verification
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          EXPECTED_IMAGE_VERSION: ${{ steps.build_meta.outputs.version }}
+        run: |
+          for arch in amd64 arm64; do
+            bash tests/entrypoint.sh "$IMAGE_DIGEST" "$arch" "$EXPECTED_IMAGE_VERSION"
+            bash tests/cosign.sh "$IMAGE_DIGEST" "$arch"
+          done
+
+      - name: Log in to the container registry
+        if: ${{ steps.build_meta.outputs.push == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tested image index
+        if: ${{ steps.build_meta.outputs.push == 'true' }}
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
 
       - name: Install Cosign
         if: ${{ steps.build_meta.outputs.push == 'true' }}
